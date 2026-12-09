@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: relief-physiotherapy-centre
+    runtime: node
+    region: singapore
+    plan: 0.5c-512mb
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /
+    disk:
+      name: appointment-data
+      mountPath: /opt/render/project/src/.private
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: "0.0.0.0"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: DOCTOR_DASHBOARD_PASSWORD
+        sync: false
+      - key: DOCTOR_SMS_TO
+        sync: false

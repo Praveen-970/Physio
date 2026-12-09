@@ -1,0 +1,12 @@
+{
+  "name": "relief-physio-website",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Relief Physiotherapy Centre website with secure appointment SMS notifications",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
