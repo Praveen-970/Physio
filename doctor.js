@@ -57,7 +57,9 @@ document.addEventListener('DOMContentLoaded', () => {
             makeDetail('Patient email', appointment.email),
             makeDetail('Phone', appointment.phone),
             makeDetail('Service', appointment.serviceType),
-            makeDetail('Treatment', appointment.treatment)
+            makeDetail('Treatment', appointment.treatment),
+            makeDetail('Patient concerns', appointment.concerns),
+            makeDetail('Home address', appointment.patientLocation)
         );
         card.append(heading, details);
 
@@ -189,6 +191,12 @@ document.addEventListener('DOMContentLoaded', () => {
         showLogin();
         portalMessage.classList.add('hidden');
     });
+
+    window.setInterval(() => {
+        if (!dashboard.classList.contains('hidden')) {
+            loadAppointments().catch((error) => console.warn('Appointment list refresh failed:', error));
+        }
+    }, 15000);
 
     fetch('/api/doctor/session', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
         .then((response) => response.json())

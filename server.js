@@ -147,6 +147,8 @@ async function addPendingAppointment(booking) {
         preferredTime: booking.preferredTime,
         serviceType: booking.serviceType,
         treatment: booking.treatment,
+        concerns: booking.concerns,
+        patientLocation: booking.patientLocation,
         status: 'pending',
         createdAt: new Date().toISOString(),
         calendarEventId: null,
@@ -321,7 +323,8 @@ function getValidBooking(data) {
         preferredTime: cleanText(data.preferred_time, 8),
         serviceType: data.service_type === 'home' ? 'Home Service' : data.service_type === 'self' ? 'Clinical Visit' : '',
         patientLocation: cleanText(data.patient_location, 400),
-        treatment: TREATMENT_NAMES.has(cleanText(data.concerns, 160)) ? cleanText(data.concerns, 160) : ''
+        treatment: TREATMENT_NAMES.has(cleanText(data.concerns, 160)) ? cleanText(data.concerns, 160) : '',
+        concerns: cleanText(data.concerns, 600)
     };
     const parsedDate = new Date(`${booking.preferredDate}T00:00:00.000Z`);
     const dateIsValid = /^\d{4}-\d{2}-\d{2}$/.test(booking.preferredDate)
@@ -399,6 +402,46 @@ async function sendPatientBookingEmail(booking) {
         return response.ok;
     } catch (error) {
         console.error(`Patient confirmation email request failed (${error.name || 'network error'}).`);
+        return false;
+    }
+}
+
+async function sendClinicBookingEmail(booking) {
+    const clinicEmail = cleanText(process.env.CLINIC_BOOKING_EMAIL || 'itsmeucantfind5@gmail.com', 254).toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clinicEmail)) return false;
+
+    const form = new URLSearchParams({
+        _subject: `New appointment request - ${booking.preferredDate} ${booking.preferredTime}`,
+        _captcha: 'false',
+        name: booking.name,
+        phone: booking.phone,
+        email: booking.email,
+        service: booking.serviceType,
+        date: booking.preferredDate,
+        time: booking.preferredTime,
+        treatment: booking.treatment || 'Not specified',
+        concerns: booking.concerns || 'Not provided',
+        patient_location: booking.patientLocation || 'Not applicable'
+    });
+
+    try {
+        const response = await fetch(`https://formsubmit.co/ajax/${clinicEmail}`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+                Accept: 'application/json'
+            },
+            body: form.toString(),
+            signal: AbortSignal.timeout(10000)
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok || result.success === false || result.success === 'false') {
+            console.error(`FormSubmit rejected the clinic booking email (HTTP ${response.status}).`);
+            return false;
+        }
+        return true;
+    } catch (error) {
+        console.error(`Clinic booking email request failed (${error.name || 'network error'}).`);
         return false;
     }
 }
@@ -636,11 +679,13 @@ async function sendBookingFollowUp(request, response) {
         return sendJson(response, 500, { success: false, message: 'The doctor confirmation request could not be saved.' });
     }
 
+    const clinicEmailSent = await sendClinicBookingEmail(booking);
     const patientEmailSent = await sendPatientBookingEmail(booking);
     const calendarEventId = await createGoogleCalendarInvite(booking);
     try {
         await updateAppointmentRecord(appointment.id, {
             calendarEventId,
+            clinicEmailSent,
             patientEmailSent,
             calendarInviteCreated: Boolean(calendarEventId)
         });
@@ -649,6 +694,7 @@ async function sendBookingFollowUp(request, response) {
     }
     return sendJson(response, 200, {
         success: true,
+        clinicEmailSent,
         patientEmailSent,
         calendarInviteCreated: Boolean(calendarEventId),
         doctorPortalSaved: true
@@ -717,6 +763,8 @@ async function listDoctorAppointments(request, response) {
                 preferredTime: appointment.preferredTime,
                 serviceType: appointment.serviceType,
                 treatment: appointment.treatment,
+                concerns: appointment.concerns || '',
+                patientLocation: appointment.patientLocation || '',
                 status: appointment.status,
                 calendarInviteCreated: appointment.calendarInviteCreated === true,
                 calendarUpdated: appointment.calendarUpdated === true

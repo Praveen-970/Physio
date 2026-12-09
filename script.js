@@ -243,20 +243,18 @@ document.addEventListener('DOMContentLoaded', () => {
             if (formError) formError.classList.add('hidden');
 
             try {
-                const formAction = new URL(bookingForm.action, window.location.href);
-                if (formAction.hostname === 'formsubmit.co') {
-                    formAction.pathname = `/ajax${formAction.pathname}`;
-                }
-
-                const emailResponse = await fetch(formAction, {
+                const followUpResponse = await fetch('/api/booking-follow-up', {
                     method: 'POST',
-                    body: new FormData(bookingForm),
-                    headers: { Accept: 'application/json' }
+                    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                    body: JSON.stringify(bookingDetails)
                 });
-                const emailResult = await emailResponse.json();
-                if (!emailResponse.ok || emailResult.success === false || emailResult.success === 'false') {
-                    throw new Error(emailResult.message || 'The booking request could not be sent.');
+                const followUpResult = await followUpResponse.json().catch(() => ({}));
+                if (!followUpResponse.ok || followUpResult.success !== true || followUpResult.doctorPortalSaved !== true) {
+                    throw new Error(followUpResult.message || 'The booking could not be saved. Please try again.');
                 }
+                const clinicEmailSent = followUpResult.clinicEmailSent === true;
+                const patientEmailSent = followUpResult.patientEmailSent === true;
+                const calendarInviteCreated = followUpResult.calendarInviteCreated === true;
 
                 let smsSent = false;
                 try {
@@ -274,24 +272,6 @@ document.addEventListener('DOMContentLoaded', () => {
                     console.error('Booking email sent, but SMS notification failed:', smsError);
                 }
 
-                let patientEmailSent = false;
-                let calendarInviteCreated = false;
-                try {
-                    const followUpResponse = await fetch('/api/booking-follow-up', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-                        body: JSON.stringify(bookingDetails)
-                    });
-                    const followUpResult = await followUpResponse.json().catch(() => ({}));
-                    if (!followUpResponse.ok || followUpResult.success !== true) {
-                        throw new Error(followUpResult.message || 'Booking follow-up could not be sent.');
-                    }
-                    patientEmailSent = followUpResult.patientEmailSent === true;
-                    calendarInviteCreated = followUpResult.calendarInviteCreated === true;
-                } catch (followUpError) {
-                    console.error('Clinic booking email was sent, but patient email/calendar follow-up failed:', followUpError);
-                }
-
                 bookingForm.reset();
                 locationField?.classList.add('hidden');
                 if (patientLocation) {
@@ -300,7 +280,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 locationStatus?.classList.add('hidden');
                 if (formSuccessMessage) {
-                    const messages = ['Your appointment request was emailed to the clinic.'];
+                    const messages = [clinicEmailSent
+                        ? 'Your appointment request was emailed to the clinic.'
+                        : 'Your request is saved in the doctor portal, but the clinic email could not be sent. Please call the clinic to confirm receipt.'];
                     messages.push(patientEmailSent
                         ? 'A booking receipt was sent to your email.'
                         : 'You will receive a confirmation email after the doctor reviews your request.');
