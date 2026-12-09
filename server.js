@@ -365,10 +365,10 @@ function getAppointmentDateTimes(preferredDate, preferredTime) {
     };
 }
 
-async function sendPatientBookingEmail(booking) {
+async function sendPatientBookingEmail(booking, clinicEmailSent = false) {
     const apiKey = process.env.RESEND_API_KEY;
     const from = process.env.BOOKING_EMAIL_FROM;
-    if (!apiKey || !from) return false;
+    if (!apiKey || !from) return clinicEmailSent;
 
     const text = [
         `Hello ${booking.name},`,
@@ -410,7 +410,9 @@ async function sendClinicBookingEmail(booking) {
     const clinicEmail = cleanText(process.env.CLINIC_BOOKING_EMAIL || 'itsmeucantfind5@gmail.com', 254).toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clinicEmail)) return false;
 
+    const resendReceiptConfigured = Boolean(process.env.RESEND_API_KEY && process.env.BOOKING_EMAIL_FROM);
     const form = new URLSearchParams({
+        ...(resendReceiptConfigured ? {} : { _cc: booking.email }),
         _subject: `New appointment request - ${booking.preferredDate} ${booking.preferredTime}`,
         _captcha: 'false',
         name: booking.name,
@@ -680,7 +682,7 @@ async function sendBookingFollowUp(request, response) {
     }
 
     const clinicEmailSent = await sendClinicBookingEmail(booking);
-    const patientEmailSent = await sendPatientBookingEmail(booking);
+    const patientEmailSent = await sendPatientBookingEmail(booking, clinicEmailSent);
     const calendarEventId = await createGoogleCalendarInvite(booking);
     try {
         await updateAppointmentRecord(appointment.id, {
