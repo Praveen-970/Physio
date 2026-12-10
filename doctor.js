@@ -74,11 +74,13 @@ document.addEventListener('DOMContentLoaded', () => {
             const confirmButton = document.createElement('button');
             confirmButton.type = 'button';
             confirmButton.className = 'rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white font-semibold px-4 py-2.5 transition-colors';
-            confirmButton.textContent = 'Confirm and email patient';
+            confirmButton.textContent = 'Confirm and draft patient email';
             confirmButton.addEventListener('click', async () => {
                 confirmButton.disabled = true;
-                confirmButton.textContent = 'Sending confirmation…';
+                confirmButton.textContent = 'Confirming appointment…';
                 portalMessage.classList.add('hidden');
+                const draftWindow = window.open('about:blank', '_blank');
+                if (draftWindow) draftWindow.opener = null;
                 try {
                     const response = await fetch(`/api/doctor/appointments/${encodeURIComponent(appointment.id)}/confirm`, {
                         method: 'POST',
@@ -96,18 +98,42 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (!response.ok || result.success !== true) {
                         throw new Error(result.message || 'The appointment could not be confirmed.');
                     }
+                    const mailSubject = `Appointment confirmed - ${formatDate(appointment.preferredDate)}`;
+                    const mailBody = [
+                        `Hello ${appointment.name},`,
+                        '',
+                        'Your appointment at Relief Physiotherapy Centre has been confirmed.',
+                        `Date: ${formatDate(appointment.preferredDate)}`,
+                        `Time: ${appointment.preferredTime} (India Standard Time)`,
+                        `Service: ${appointment.serviceType}`,
+                        appointment.treatment ? `Treatment: ${appointment.treatment}` : '',
+                        '',
+                        'Please contact the clinic if you need to make any changes.',
+                        'Relief Physiotherapy Centre'
+                    ].filter(Boolean).join('\n');
+                    const mailto = `mailto:${encodeURIComponent(appointment.email)}?${new URLSearchParams({ subject: mailSubject, body: mailBody })}`;
+                    if (draftWindow && !draftWindow.closed) draftWindow.location.href = mailto;
+
                     showPortalMessage(result.calendarUpdated
-                        ? 'Appointment confirmed. The patient email and calendar update were sent.'
-                        : 'Appointment confirmed and the patient email was sent. The calendar event could not be updated.');
+                        ? 'Appointment moved to Confirmed. The email draft is open; send it from your mail app. Calendar updated.'
+                        : 'Appointment moved to Confirmed. The email draft is open; send it from your mail app. Calendar could not be updated.');
+                    const draftLink = document.createElement('a');
+                    draftLink.href = mailto;
+                    draftLink.target = '_blank';
+                    draftLink.rel = 'noopener';
+                    draftLink.className = 'ml-1 underline font-semibold';
+                    draftLink.textContent = 'Open email draft';
+                    portalMessage.append(draftLink);
                     try {
                         await loadAppointments();
                     } catch {
-                        showPortalMessage('The appointment is confirmed and the patient email was sent, but the list could not refresh. Use Refresh to reload it.', true);
+                        showPortalMessage('Appointment confirmed and the email draft is ready, but the list could not refresh. Use Refresh to reload it.', true);
                     }
                 } catch (error) {
+                    if (draftWindow && !draftWindow.closed) draftWindow.close();
                     showPortalMessage(error.message || 'The appointment could not be confirmed.', true);
                     confirmButton.disabled = false;
-                    confirmButton.textContent = 'Confirm and email patient';
+                    confirmButton.textContent = 'Confirm and draft patient email';
                 }
             });
             footer.append(confirmButton);

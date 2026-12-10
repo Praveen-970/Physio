@@ -803,18 +803,19 @@ async function confirmDoctorAppointment(request, response, appointmentId) {
             return sendJson(response, 409, { success: false, message: 'This appointment is already confirmed.' });
         }
 
-        const emailSent = await sendAppointmentConfirmedEmail(appointment);
-        if (!emailSent) {
-            return sendJson(response, 503, { success: false, message: 'The patient confirmation email could not be sent, so the appointment remains pending.' });
-        }
-
-        const calendarUpdated = await confirmGoogleCalendarInvite(appointment);
         await updateAppointmentRecord(appointmentId, {
             status: 'confirmed',
             confirmedAt: new Date().toISOString(),
+            calendarUpdated: false
+        });
+
+        const calendarUpdated = await confirmGoogleCalendarInvite(appointment);
+        await updateAppointmentRecord(appointmentId, { calendarUpdated });
+        return sendJson(response, 200, {
+            success: true,
+            emailDraftRequired: true,
             calendarUpdated
         });
-        return sendJson(response, 200, { success: true, emailSent: true, calendarUpdated });
     } catch (error) {
         console.error(`Appointment confirmation could not be completed (${error.code || 'confirmation error'}).`);
         return sendJson(response, 500, { success: false, message: 'The confirmation could not be completed. Refresh the page and check its status.' });
