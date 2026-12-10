@@ -2,6 +2,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { createExcelWorkbook } = require('./spreadsheet');
 
 const SITE_ROOT = __dirname;
 const MAX_BODY_BYTES = 8 * 1024;
@@ -9,7 +10,10 @@ const RATE_WINDOW_MS = 15 * 60 * 1000;
 const RATE_LIMIT = 5;
 const APPOINTMENT_TIMES = ['09:00 AM', '10:00 AM', '11:00 AM', '12:00 PM', '02:00 PM', '03:00 PM', '04:00 PM', '05:00 PM', '06:00 PM', '07:00 PM'];
 const TREATMENT_NAMES = new Set(['Electrotherapy', 'Manual Mobilization', 'Gait Training', 'Static Cycling', 'Shoulder Wheel and Pulley Exercises']);
-const APPOINTMENT_STORE = path.join(SITE_ROOT, '.private', 'appointments.json');
+const PRIVATE_STORE = path.join(SITE_ROOT, '.private');
+const APPOINTMENT_STORE = path.join(PRIVATE_STORE, 'appointments.json');
+const COMPLETED_APPOINTMENTS_DIRECTORY = path.join(PRIVATE_STORE, 'completed-appointments');
+const COMPLETED_RETENTION_MONTHS = 3;
 const DOCTOR_SESSION_COOKIE = 'doctor_session';
 const DOCTOR_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const requestsByIp = new Map();
@@ -18,6 +22,7 @@ const doctorLoginAttemptsByIp = new Map();
 const doctorSessions = new Map();
 const appointmentsBeingConfirmed = new Set();
 const appointmentsBeingCompleted = new Set();
+let appointmentStoreQueue = Promise.resolve();
 
 loadEnvFile();
 
@@ -114,6 +119,113 @@ function allowRequest(request, response, tracker = requestsByIp) {
     return true;
 }
 
+function withAppointmentStoreLock(task) {
+    const operation = appointmentStoreQueue.then(task, task);
+    appointmentStoreQueue = operation.catch(() => {});
+    return operation;
+}
+
+function getIndiaDateKey(value) {
+    return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit'
+    }).format(new Date(value));
+}
+
+function getThreeMonthCutoff(now = new Date()) {
+    const cutoff = new Date(now);
+    const originalDay = cutoff.getUTCDate();
+    cutoff.setUTCDate(1);
+    cutoff.setUTCFullYear(cutoff.getUTCFullYear(), cutoff.getUTCMonth() - COMPLETED_RETENTION_MONTHS, 1);
+    const lastDayOfTargetMonth = new Date(Date.UTC(cutoff.getUTCFullYear(), cutoff.getUTCMonth() + 1, 0)).getUTCDate();
+    cutoff.setUTCDate(Math.min(originalDay, lastDayOfTargetMonth));
+    return cutoff;
+}
+
+function toExcelCell(value) {
+    const text = String(value ?? '');
+    return text.startsWith('=') || text.startsWith('+') || text.startsWith('-') || text.startsWith('@')
+        ? `'${text}`
+        : text;
+}
+
+async function writeCompletedAppointmentsWorkbook(appointments, appointmentDate) {
+    const completedDate = appointmentDate;
+    const rows = [[
+        'Appointment date', 'Appointment time', 'Completed date (India)', 'Completed at (UTC)',
+        'Patient name', 'Phone', 'Patient email', 'Service', 'Treatment', 'Concerns', 'Home location', 'Appointment ID'
+    ]];
+    for (const appointment of appointments) {
+        if (appointment.status !== 'completed' || !appointment.completedAt
+            || appointment.preferredDate !== completedDate) continue;
+        rows.push([
+            appointment.preferredDate,
+            appointment.preferredTime,
+            getIndiaDateKey(appointment.completedAt),
+            appointment.completedAt,
+            appointment.name,
+            appointment.phone,
+            appointment.email,
+            appointment.serviceType,
+            appointment.treatment,
+            appointment.concerns,
+            appointment.patientLocation,
+            appointment.id
+        ].map(toExcelCell));
+    }
+
+    await fs.promises.mkdir(COMPLETED_APPOINTMENTS_DIRECTORY, { recursive: true, mode: 0o700 });
+    await fs.promises.chmod(COMPLETED_APPOINTMENTS_DIRECTORY, 0o700);
+    const fileName = `completed-appointments-${completedDate}.xlsx`;
+    const filePath = path.join(COMPLETED_APPOINTMENTS_DIRECTORY, fileName);
+    const temporaryFile = path.join(COMPLETED_APPOINTMENTS_DIRECTORY, `.${crypto.randomUUID()}.tmp`);
+    try {
+        await fs.promises.writeFile(temporaryFile, createExcelWorkbook(rows), { mode: 0o600 });
+        await fs.promises.rename(temporaryFile, filePath);
+    } finally {
+        await fs.promises.rm(temporaryFile, { force: true }).catch(() => {});
+    }
+    return fileName;
+}
+
+async function pruneCompletedAppointments() {
+    return withAppointmentStoreLock(async () => {
+        const cutoff = getThreeMonthCutoff();
+        const appointments = await readAppointments();
+        const retainedAppointments = appointments.filter((appointment) => {
+            if (appointment.status !== 'completed') return true;
+            const completedTime = Date.parse(appointment.completedAt || '');
+            return Number.isFinite(completedTime) && completedTime >= cutoff.getTime();
+        });
+        if (retainedAppointments.length !== appointments.length) await writeAppointments(retainedAppointments);
+
+        const completedByDate = new Map();
+        for (const appointment of retainedAppointments) {
+            if (appointment.status !== 'completed' || !appointment.completedAt || !appointment.preferredDate) continue;
+            const date = appointment.preferredDate;
+            if (!completedByDate.has(date)) completedByDate.set(date, []);
+            completedByDate.get(date).push(appointment);
+        }
+
+        let existingFiles = [];
+        try {
+            existingFiles = await fs.promises.readdir(COMPLETED_APPOINTMENTS_DIRECTORY);
+        } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+        }
+        for (const fileName of existingFiles) {
+            if (!/^completed-appointments-\d{4}-\d{2}-\d{2}\.xlsx$/.test(fileName)) continue;
+            const date = fileName.slice('completed-appointments-'.length, -'.xlsx'.length);
+            if (!completedByDate.has(date)) {
+                await fs.promises.rm(path.join(COMPLETED_APPOINTMENTS_DIRECTORY, fileName), { force: true });
+            }
+        }
+        for (const [date, dailyAppointments] of completedByDate) {
+            await writeCompletedAppointmentsWorkbook(dailyAppointments, date);
+        }
+        return retainedAppointments.length !== appointments.length;
+    });
+}
+
 async function readAppointments() {
     try {
         const stored = JSON.parse(await fs.promises.readFile(APPOINTMENT_STORE, 'utf8'));
@@ -138,8 +250,9 @@ async function writeAppointments(appointments) {
 }
 
 async function addPendingAppointment(booking) {
-    const appointments = await readAppointments();
-    const appointment = {
+    return withAppointmentStoreLock(async () => {
+        const appointments = await readAppointments();
+        const appointment = {
         id: crypto.randomUUID(),
         name: booking.name,
         phone: booking.phone,
@@ -155,18 +268,21 @@ async function addPendingAppointment(booking) {
         calendarEventId: null,
         calendarUpdated: false
     };
-    appointments.push(appointment);
-    await writeAppointments(appointments);
-    return appointment;
+        appointments.push(appointment);
+        await writeAppointments(appointments);
+        return appointment;
+    });
 }
 
 async function updateAppointmentRecord(id, updates) {
-    const appointments = await readAppointments();
-    const index = appointments.findIndex((appointment) => appointment.id === id);
-    if (index === -1) return null;
-    appointments[index] = { ...appointments[index], ...updates };
-    await writeAppointments(appointments);
-    return appointments[index];
+    return withAppointmentStoreLock(async () => {
+        const appointments = await readAppointments();
+        const index = appointments.findIndex((appointment) => appointment.id === id);
+        if (index === -1) return null;
+        appointments[index] = { ...appointments[index], ...updates };
+        await writeAppointments(appointments);
+        return appointments[index];
+    });
 }
 
 function getDoctorSessionToken(request) {
@@ -527,43 +643,6 @@ async function sendConfirmedEmailViaFormSubmit(appointment, message, subject = '
     }
 }
 
-async function sendAppointmentCompletionEmail(appointment) {
-    const apiKey = process.env.RESEND_API_KEY;
-    const from = process.env.BOOKING_EMAIL_FROM;
-    const subject = 'Your physiotherapy appointment has been completed';
-    const message = [
-        `Hello ${appointment.name},`,
-        '',
-        'Your appointment at Relief Physiotherapy Centre has been successfully completed.',
-        `Date: ${appointment.preferredDate}`,
-        `Time: ${appointment.preferredTime} (India Standard Time)`,
-        `Service: ${appointment.serviceType}`,
-        appointment.treatment ? `Treatment: ${appointment.treatment}` : '',
-        '',
-        'Thank you for choosing Relief Physiotherapy Centre.'
-    ].filter(Boolean).join('\n');
-
-    if (!apiKey || !from) return sendConfirmedEmailViaFormSubmit(appointment, message, subject);
-
-    try {
-        const response = await fetch('https://api.resend.com/emails', {
-            method: 'POST',
-            headers: {
-                Authorization: `Bearer ${apiKey}`,
-                'Content-Type': 'application/json',
-                Accept: 'application/json'
-            },
-            body: JSON.stringify({ from, to: [appointment.email], subject, text: message }),
-            signal: AbortSignal.timeout(10000)
-        });
-        if (!response.ok) console.error(`Appointment completion email was rejected (HTTP ${response.status}).`);
-        return response.ok;
-    } catch (error) {
-        console.error(`Appointment completion email request failed (${error.name || 'network error'}).`);
-        return false;
-    }
-}
-
 async function getGoogleCalendarAccessToken() {
     const clientId = process.env.GOOGLE_OAUTH_CLIENT_ID;
     const clientSecret = process.env.GOOGLE_OAUTH_CLIENT_SECRET;
@@ -880,36 +959,38 @@ async function completeDoctorAppointment(request, response, appointmentId) {
 
     appointmentsBeingCompleted.add(appointmentId);
     try {
-        const appointments = await readAppointments();
-        const appointment = appointments.find((item) => item.id === appointmentId);
-        if (!appointment) {
-            return sendJson(response, 404, { success: false, message: 'Appointment not found.' });
-        }
-        if (appointment.status !== 'confirmed') {
-            return sendJson(response, 409, { success: false, message: 'Only confirmed appointments can be marked done.' });
-        }
+        const result = await withAppointmentStoreLock(async () => {
+            const appointments = await readAppointments();
+            const appointment = appointments.find((item) => item.id === appointmentId);
+            if (!appointment) return { errorStatus: 404, message: 'Appointment not found.' };
+            if (appointment.status === 'completed') {
+                const archiveFile = await writeCompletedAppointmentsWorkbook(appointments, appointment.preferredDate);
+                return { archiveFile, status: 'completed' };
+            }
+            if (appointment.status !== 'confirmed') {
+                return { errorStatus: 409, message: 'Only confirmed appointments can be marked done.' };
+            }
 
-        const patientEmailSent = await sendAppointmentCompletionEmail(appointment);
-        if (!patientEmailSent) {
-            return sendJson(response, 502, {
-                success: false,
-                patientEmailSent: false,
-                message: 'The completion email could not be sent. The appointment remains in the active list; try again later.'
-            });
-        }
-
-        const completedAppointment = await updateAppointmentRecord(appointmentId, {
-            status: 'completed',
-            completedAt: new Date().toISOString(),
-            completionEmailSent: true
+            const completedAt = new Date().toISOString();
+            const updatedAppointment = { ...appointment, status: 'completed', completedAt };
+            const updatedAppointments = appointments.map((item) => item.id === appointmentId ? updatedAppointment : item);
+            const archiveFile = await writeCompletedAppointmentsWorkbook(updatedAppointments, appointment.preferredDate);
+            await writeAppointments(updatedAppointments);
+            return { archiveFile, status: 'completed' };
         });
-        if (!completedAppointment) {
-            return sendJson(response, 404, { success: false, patientEmailSent: true, message: 'The completion email was sent, but the appointment record could not be found.' });
+        if (result.errorStatus) {
+            return sendJson(response, result.errorStatus, { success: false, message: result.message });
         }
-        return sendJson(response, 200, { success: true, patientEmailSent: true, status: 'completed' });
+        return sendJson(response, 200, {
+            success: true,
+            archived: true,
+            status: result.status,
+            archiveFile: result.archiveFile,
+            retentionMonths: COMPLETED_RETENTION_MONTHS
+        });
     } catch (error) {
-        console.error(`Appointment completion could not be completed (${error.code || 'completion error'}).`);
-        return sendJson(response, 500, { success: false, message: 'The appointment could not be marked done. Refresh the page and check its status.' });
+        console.error(`Appointment archive could not be saved (${error.code || 'archive error'}).`);
+        return sendJson(response, 500, { success: false, message: 'The appointment could not be archived. Refresh and try again.' });
     } finally {
         appointmentsBeingCompleted.delete(appointmentId);
     }
@@ -1049,4 +1130,13 @@ const port = Number(process.env.PORT || 3000);
 const host = process.env.HOST || '127.0.0.1';
 server.listen(port, host, () => {
     console.log(`Clinic site server listening at http://${host}:${port}`);
+    pruneCompletedAppointments().catch((error) => {
+        console.error(`Completed appointment retention cleanup failed (${error.code || 'cleanup error'}).`);
+    });
+    const archiveCleanupTimer = setInterval(() => {
+        pruneCompletedAppointments().catch((error) => {
+            console.error(`Completed appointment retention cleanup failed (${error.code || 'cleanup error'}).`);
+        });
+    }, 6 * 60 * 60 * 1000);
+    archiveCleanupTimer.unref();
 });

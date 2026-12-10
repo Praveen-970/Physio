@@ -165,7 +165,7 @@ document.addEventListener('DOMContentLoaded', () => {
             doneButton.textContent = 'Mark appointment done';
             doneButton.addEventListener('click', async () => {
                 doneButton.disabled = true;
-                doneButton.textContent = 'Sending completion email…';
+                doneButton.textContent = 'Saving appointment…';
                 portalMessage.classList.add('hidden');
                 try {
                     const response = await fetch(`/api/doctor/appointments/${encodeURIComponent(appointment.id)}/complete`, {
@@ -181,15 +181,15 @@ document.addEventListener('DOMContentLoaded', () => {
                         loginError.classList.remove('hidden');
                         throw new Error('Your session expired. Please sign in again.');
                     }
-                    if (!response.ok || result.success !== true || result.patientEmailSent !== true) {
-                        throw new Error(result.message || 'The patient completion email could not be sent.');
+                    if (!response.ok || result.success !== true || result.archived !== true) {
+                        throw new Error(result.message || 'The appointment could not be saved to the server spreadsheet.');
                     }
 
                     card.remove();
                     emptyConfirmed.classList.toggle('hidden', confirmedList.childElementCount > 0);
-                    showPortalMessage('Appointment marked done. A completion email was sent to the patient.');
+                    showPortalMessage(`Appointment marked done and saved to ${result.archiveFile}. No email was sent.`);
                     loadAppointments().catch((error) => {
-                        showPortalMessage(`Appointment is done and the email was sent. Refresh the list if needed. ${error.message || ''}`, true);
+                        showPortalMessage(`Appointment is done and archived. Refresh the list if needed. ${error.message || ''}`, true);
                     });
                 } catch (error) {
                     showPortalMessage(error.message || 'The appointment could not be marked done.', true);
