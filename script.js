@@ -158,6 +158,29 @@ document.addEventListener('DOMContentLoaded', () => {
     const patientLocation = document.getElementById('patient_location');
     const getLocationButton = document.getElementById('get-location-btn');
     const locationStatus = document.getElementById('location-status');
+    const locationMapLink = document.getElementById('location-map-link');
+    const phoneInput = document.getElementById('phone');
+    const treatmentSelect = document.getElementById('treatment');
+
+    phoneInput?.addEventListener('input', () => {
+        const digitsOnly = phoneInput.value.replace(/\D/g, '').slice(0, 10);
+        if (phoneInput.value !== digitsOnly) phoneInput.value = digitsOnly;
+    });
+
+    const updateLocationMapLink = () => {
+        if (!patientLocation || !locationMapLink) return;
+        const location = patientLocation.value.trim();
+        if (!location) {
+            locationMapLink.classList.add('hidden');
+            locationMapLink.removeAttribute('href');
+            return;
+        }
+        const knownMapsLink = /^https?:\/\/(?:maps\.google\.com\/|(?:www\.)?google\.com\/maps\/|maps\.app\.goo\.gl\/)/i.test(location);
+        locationMapLink.href = knownMapsLink ? location : `https://maps.google.com/?q=${encodeURIComponent(location)}`;
+        locationMapLink.classList.remove('hidden');
+    };
+
+    patientLocation?.addEventListener('input', updateLocationMapLink);
 
     if (serviceType && locationField && patientLocation) {
         const updateLocationField = () => {
@@ -171,6 +194,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     locationStatus.textContent = '';
                     locationStatus.classList.add('hidden');
                 }
+                updateLocationMapLink();
             }
         };
 
@@ -195,7 +219,8 @@ document.addEventListener('DOMContentLoaded', () => {
             ({ coords }) => {
                 const mapUrl = `https://maps.google.com/?q=${coords.latitude},${coords.longitude}`;
                 patientLocation.value = mapUrl;
-                locationStatus.textContent = 'Location added. It will be included when you submit this booking request.';
+                updateLocationMapLink();
+                locationStatus.textContent = 'Home location added. Use the map link above to check the pin before submitting.';
                 getLocationButton.disabled = false;
             },
             (error) => {
@@ -226,8 +251,9 @@ document.addEventListener('DOMContentLoaded', () => {
     ]);
     const concernsField = bookingForm?.elements.namedItem('concerns');
 
-    if (treatmentNames.has(selectedTreatment) && concernsField && !concernsField.value.trim()) {
-        concernsField.value = selectedTreatment;
+    if (treatmentNames.has(selectedTreatment)) {
+        if (treatmentSelect) treatmentSelect.value = selectedTreatment;
+        if (concernsField && !concernsField.value.trim()) concernsField.value = selectedTreatment;
     }
 
     if (bookingForm) {
@@ -279,6 +305,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     patientLocation.disabled = true;
                 }
                 locationStatus?.classList.add('hidden');
+                updateLocationMapLink();
                 if (formSuccessMessage) {
                     const messages = [clinicEmailSent
                         ? 'Your appointment request was emailed to the clinic.'

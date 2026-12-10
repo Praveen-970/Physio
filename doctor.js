@@ -35,6 +35,20 @@ document.addEventListener('DOMContentLoaded', () => {
         return row;
     };
 
+    const makeEmailDetail = (label, email) => {
+        const row = document.createElement('p');
+        row.className = 'text-sm text-slate-600';
+        const strong = document.createElement('strong');
+        strong.className = 'text-slate-800';
+        strong.textContent = `${label}: `;
+        const link = document.createElement('a');
+        link.className = 'text-teal-700 underline underline-offset-2 hover:text-teal-900';
+        link.href = `mailto:${email}`;
+        link.textContent = email || '—';
+        row.append(strong, link);
+        return row;
+    };
+
     const formatDate = (dateValue) => {
         const [year, month, day] = dateValue.split('-').map(Number);
         return new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeZone: 'UTC' })
@@ -54,7 +68,7 @@ document.addEventListener('DOMContentLoaded', () => {
         details.append(
             makeDetail('Date', formatDate(appointment.preferredDate)),
             makeDetail('Time', `${appointment.preferredTime} IST`),
-            makeDetail('Patient email', appointment.email),
+            makeEmailDetail('Patient email', appointment.email),
             makeDetail('Phone', appointment.phone),
             makeDetail('Service', appointment.serviceType),
             makeDetail('Treatment', appointment.treatment),
@@ -137,11 +151,53 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             });
             footer.append(confirmButton);
-        } else if (appointment.calendarUpdated) {
-            const calendarStatus = document.createElement('span');
-            calendarStatus.className = 'text-sm text-green-700';
-            calendarStatus.textContent = 'Calendar updated';
-            footer.append(calendarStatus);
+        } else if (appointment.status === 'confirmed') {
+            if (appointment.calendarUpdated) {
+                const calendarStatus = document.createElement('span');
+                calendarStatus.className = 'text-sm text-green-700';
+                calendarStatus.textContent = 'Calendar updated';
+                footer.append(calendarStatus);
+            }
+
+            const doneButton = document.createElement('button');
+            doneButton.type = 'button';
+            doneButton.className = 'rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-semibold px-4 py-2.5 transition-colors';
+            doneButton.textContent = 'Mark appointment done';
+            doneButton.addEventListener('click', async () => {
+                doneButton.disabled = true;
+                doneButton.textContent = 'Sending completion email…';
+                portalMessage.classList.add('hidden');
+                try {
+                    const response = await fetch(`/api/doctor/appointments/${encodeURIComponent(appointment.id)}/complete`, {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                        body: '{}'
+                    });
+                    const result = await response.json().catch(() => ({}));
+                    if (response.status === 401) {
+                        showLogin();
+                        loginError.textContent = 'Your session expired. Please sign in again.';
+                        loginError.classList.remove('hidden');
+                        throw new Error('Your session expired. Please sign in again.');
+                    }
+                    if (!response.ok || result.success !== true || result.patientEmailSent !== true) {
+                        throw new Error(result.message || 'The patient completion email could not be sent.');
+                    }
+
+                    card.remove();
+                    emptyConfirmed.classList.toggle('hidden', confirmedList.childElementCount > 0);
+                    showPortalMessage('Appointment marked done. A completion email was sent to the patient.');
+                    loadAppointments().catch((error) => {
+                        showPortalMessage(`Appointment is done and the email was sent. Refresh the list if needed. ${error.message || ''}`, true);
+                    });
+                } catch (error) {
+                    showPortalMessage(error.message || 'The appointment could not be marked done.', true);
+                    doneButton.disabled = false;
+                    doneButton.textContent = 'Mark appointment done';
+                }
+            });
+            footer.append(doneButton);
         }
         card.append(footer);
         return card;

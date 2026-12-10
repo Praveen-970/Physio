@@ -17,6 +17,7 @@ const followUpRequestsByIp = new Map();
 const doctorLoginAttemptsByIp = new Map();
 const doctorSessions = new Map();
 const appointmentsBeingConfirmed = new Set();
+const appointmentsBeingCompleted = new Set();
 
 loadEnvFile();
 
@@ -261,12 +262,12 @@ async function sendAppointmentSms(request, response) {
     }
 
     const name = cleanText(data.name, 36);
-    const phone = cleanText(data.phone, 24);
+    const phone = cleanText(data.phone, 10);
     const preferredDate = cleanText(data.preferred_date, 10);
     const preferredTime = cleanText(data.preferred_time, 8);
     const serviceType = data.service_type === 'home' ? 'Home Service' : data.service_type === 'self' ? 'Clinical Visit' : '';
 
-    if (!name || !/^[+\d() .-]{7,24}$/.test(phone) || !/^\d{4}-\d{2}-\d{2}$/.test(preferredDate)
+    if (!name || !/^\d{10}$/.test(phone) || !/^\d{4}-\d{2}-\d{2}$/.test(preferredDate)
         || !APPOINTMENT_TIMES.includes(preferredTime)
         || !serviceType) {
         return sendJson(response, 400, { success: false, message: 'Please provide valid appointment details.' });
@@ -317,20 +318,21 @@ function getValidBooking(data) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
     const booking = {
         name: cleanText(data.name, 70),
-        phone: cleanText(data.phone, 24),
+        phone: cleanText(data.phone, 10),
         email: cleanText(data.email, 254).toLowerCase(),
         preferredDate: cleanText(data.preferred_date, 10),
         preferredTime: cleanText(data.preferred_time, 8),
         serviceType: data.service_type === 'home' ? 'Home Service' : data.service_type === 'self' ? 'Clinical Visit' : '',
         patientLocation: cleanText(data.patient_location, 400),
-        treatment: TREATMENT_NAMES.has(cleanText(data.concerns, 160)) ? cleanText(data.concerns, 160) : '',
+        treatment: cleanText(data.treatment, 80) || cleanText(data.concerns, 80),
         concerns: cleanText(data.concerns, 600)
     };
     const parsedDate = new Date(`${booking.preferredDate}T00:00:00.000Z`);
     const dateIsValid = /^\d{4}-\d{2}-\d{2}$/.test(booking.preferredDate)
         && !Number.isNaN(parsedDate.getTime())
         && parsedDate.toISOString().startsWith(`${booking.preferredDate}T`);
-    if (!booking.name || !/^[+\d() .-]{7,24}$/.test(booking.phone)
+    if (!booking.name || !/^\d{10}$/.test(booking.phone)
+        || !TREATMENT_NAMES.has(booking.treatment)
         || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(booking.email)
         || !dateIsValid || !APPOINTMENT_TIMES.includes(booking.preferredTime)
         || !booking.serviceType || (booking.serviceType === 'Home Service' && !booking.patientLocation)) {
@@ -491,12 +493,12 @@ async function sendAppointmentConfirmedEmail(appointment) {
     }
 }
 
-async function sendConfirmedEmailViaFormSubmit(appointment, message) {
+async function sendConfirmedEmailViaFormSubmit(appointment, message, subject = 'Appointment confirmed - Relief Physiotherapy Centre') {
     const clinicEmail = cleanText(process.env.CLINIC_BOOKING_EMAIL || 'itsmeucantfind5@gmail.com', 254).toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clinicEmail)) return false;
 
     const form = new URLSearchParams({
-        _subject: 'Appointment confirmed - Relief Physiotherapy Centre',
+        _subject: subject,
         _captcha: 'false',
         _cc: appointment.email,
         name: 'Relief Physiotherapy Centre',
@@ -521,6 +523,43 @@ async function sendConfirmedEmailViaFormSubmit(appointment, message) {
         return true;
     } catch (error) {
         console.error(`FormSubmit patient confirmation request failed (${error.name || 'network error'}).`);
+        return false;
+    }
+}
+
+async function sendAppointmentCompletionEmail(appointment) {
+    const apiKey = process.env.RESEND_API_KEY;
+    const from = process.env.BOOKING_EMAIL_FROM;
+    const subject = 'Your physiotherapy appointment has been completed';
+    const message = [
+        `Hello ${appointment.name},`,
+        '',
+        'Your appointment at Relief Physiotherapy Centre has been successfully completed.',
+        `Date: ${appointment.preferredDate}`,
+        `Time: ${appointment.preferredTime} (India Standard Time)`,
+        `Service: ${appointment.serviceType}`,
+        appointment.treatment ? `Treatment: ${appointment.treatment}` : '',
+        '',
+        'Thank you for choosing Relief Physiotherapy Centre.'
+    ].filter(Boolean).join('\n');
+
+    if (!apiKey || !from) return sendConfirmedEmailViaFormSubmit(appointment, message, subject);
+
+    try {
+        const response = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${apiKey}`,
+                'Content-Type': 'application/json',
+                Accept: 'application/json'
+            },
+            body: JSON.stringify({ from, to: [appointment.email], subject, text: message }),
+            signal: AbortSignal.timeout(10000)
+        });
+        if (!response.ok) console.error(`Appointment completion email was rejected (HTTP ${response.status}).`);
+        return response.ok;
+    } catch (error) {
+        console.error(`Appointment completion email request failed (${error.name || 'network error'}).`);
         return false;
     }
 }
@@ -749,7 +788,8 @@ async function listDoctorAppointments(request, response) {
         return sendJson(response, 401, { success: false, message: 'Please sign in to view appointments.' });
     }
     try {
-        const appointments = await readAppointments();
+        const appointments = (await readAppointments())
+            .filter((appointment) => appointment.status === 'pending' || appointment.status === 'confirmed');
         appointments.sort((left, right) => {
             if (left.status !== right.status) return left.status === 'pending' ? -1 : 1;
             return `${left.preferredDate} ${left.preferredTime}`.localeCompare(`${right.preferredDate} ${right.preferredTime}`);
@@ -824,6 +864,57 @@ async function confirmDoctorAppointment(request, response, appointmentId) {
     }
 }
 
+async function completeDoctorAppointment(request, response, appointmentId) {
+    if (!isSameOrigin(request)) {
+        return sendJson(response, 403, { success: false, message: 'Request origin was not accepted.' });
+    }
+    if (!getDoctorSession(request)) {
+        return sendJson(response, 401, { success: false, message: 'Please sign in to complete appointments.' });
+    }
+    if (!String(request.headers['content-type'] || '').includes('application/json')) {
+        return sendJson(response, 415, { success: false, message: 'Expected an appointment completion request.' });
+    }
+    if (appointmentsBeingCompleted.has(appointmentId)) {
+        return sendJson(response, 409, { success: false, message: 'This appointment is already being completed.' });
+    }
+
+    appointmentsBeingCompleted.add(appointmentId);
+    try {
+        const appointments = await readAppointments();
+        const appointment = appointments.find((item) => item.id === appointmentId);
+        if (!appointment) {
+            return sendJson(response, 404, { success: false, message: 'Appointment not found.' });
+        }
+        if (appointment.status !== 'confirmed') {
+            return sendJson(response, 409, { success: false, message: 'Only confirmed appointments can be marked done.' });
+        }
+
+        const patientEmailSent = await sendAppointmentCompletionEmail(appointment);
+        if (!patientEmailSent) {
+            return sendJson(response, 502, {
+                success: false,
+                patientEmailSent: false,
+                message: 'The completion email could not be sent. The appointment remains in the active list; try again later.'
+            });
+        }
+
+        const completedAppointment = await updateAppointmentRecord(appointmentId, {
+            status: 'completed',
+            completedAt: new Date().toISOString(),
+            completionEmailSent: true
+        });
+        if (!completedAppointment) {
+            return sendJson(response, 404, { success: false, patientEmailSent: true, message: 'The completion email was sent, but the appointment record could not be found.' });
+        }
+        return sendJson(response, 200, { success: true, patientEmailSent: true, status: 'completed' });
+    } catch (error) {
+        console.error(`Appointment completion could not be completed (${error.code || 'completion error'}).`);
+        return sendJson(response, 500, { success: false, message: 'The appointment could not be marked done. Refresh the page and check its status.' });
+    } finally {
+        appointmentsBeingCompleted.delete(appointmentId);
+    }
+}
+
 async function handleDoctorApi(request, response, url) {
     if (url.pathname === '/api/doctor/session') {
         if (request.method !== 'GET') {
@@ -860,6 +951,14 @@ async function handleDoctorApi(request, response, url) {
             return response.end('Method Not Allowed');
         }
         return confirmDoctorAppointment(request, response, confirmMatch[1]);
+    }
+    const completeMatch = url.pathname.match(/^\/api\/doctor\/appointments\/([a-f\d-]{36})\/complete$/i);
+    if (completeMatch) {
+        if (request.method !== 'POST') {
+            response.writeHead(405, { Allow: 'POST' });
+            return response.end('Method Not Allowed');
+        }
+        return completeDoctorAppointment(request, response, completeMatch[1]);
     }
     return sendJson(response, 404, { success: false, message: 'Doctor portal endpoint not found.' });
 }
